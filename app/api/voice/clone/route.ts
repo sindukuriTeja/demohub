@@ -1,5 +1,4 @@
 import { NextResponse } from "next/server";
-import { NextResponse } from "next/server";
 import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/db";
 
@@ -25,7 +24,6 @@ export async function POST(req: Request) {
 
     const demo = await prisma.demo.findFirst({ where: { id: demoId, workspace: { ownerId: userId } } });
     if (!demo) return NextResponse.json({ error: "Demo not found" }, { status: 404 });
-
     if (audioFile.size > 10 * 1024 * 1024) return NextResponse.json({ error: "Max 10 MB" }, { status: 400 });
 
     const elForm = new FormData();
@@ -39,15 +37,11 @@ export async function POST(req: Request) {
       body: elForm,
     });
     const elData = await elRes.json();
-    if (!elRes.ok) {
-      const msg = elData?.detail?.message || String(elData?.detail) || "Voice cloning failed";
-      return NextResponse.json({ error: msg }, { status: 502 });
-    }
+    if (!elRes.ok)
+      return NextResponse.json({ error: elData?.detail?.message || "Voice cloning failed" }, { status: 502 });
 
-    const voiceId = elData.voice_id;
-    await prisma.demo.update({ where: { id: demoId }, data: { clonedVoiceId: voiceId, clonedVoiceName: voiceName } });
-
-    return NextResponse.json({ voiceId, voiceName, message: "Voice cloned successfully" });
+    await prisma.demo.update({ where: { id: demoId }, data: { clonedVoiceId: elData.voice_id, clonedVoiceName: voiceName } });
+    return NextResponse.json({ voiceId: elData.voice_id, voiceName, message: "Voice cloned successfully" });
   } catch (err: any) {
     console.error("voice/clone:", err);
     return NextResponse.json({ error: err?.message ?? "Internal error" }, { status: 500 });

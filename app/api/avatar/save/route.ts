@@ -1,5 +1,4 @@
 import { NextResponse } from "next/server";
-import { NextResponse } from "next/server";
 import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/db";
 
@@ -30,16 +29,11 @@ export async function POST(req: Request) {
     const path = await import("path");
     const dir = path.join(process.cwd(), "public", "avatars", step.demoId);
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-
     const filename = `${stepId}.webm`;
     fs.writeFileSync(path.join(dir, filename), Buffer.from(await videoFile.arrayBuffer()));
     const videoUrl = `/avatars/${step.demoId}/${filename}`;
 
-    await prisma.demoStep.update({
-      where: { id: stepId },
-      data: { avatarVideoUrl: videoUrl, avatarStatus: "done" },
-    });
-
+    await prisma.demoStep.update({ where: { id: stepId }, data: { avatarVideoUrl: videoUrl, avatarStatus: "done" } });
     return NextResponse.json({ videoUrl });
   } catch (err: any) {
     console.error("avatar/save:", err);
