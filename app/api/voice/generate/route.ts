@@ -9,7 +9,6 @@ export async function POST(req: Request) {
   try {
     const session = await auth();
     if (!session?.user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-    const userId = session.user.id as string;
 
     const apiKey = process.env.ELEVENLABS_API_KEY;
     if (!apiKey) return NextResponse.json({ error: "ELEVENLABS_API_KEY not set" }, { status: 503 });
@@ -22,16 +21,23 @@ export async function POST(req: Request) {
       where: { id: stepId },
       include: { demo: { include: { workspace: true } } },
     });
-    if (!step || step.demo.workspace.ownerId !== userId)
+    if (!step || step.demo.workspace.ownerId !== session.user.id)
       return NextResponse.json({ error: "Step not found" }, { status: 404 });
 
     const voiceId = reqVoiceId || step.demo.clonedVoiceId || "21m00Tcm4TlvDq8ikWAM";
 
-    await prisma.demoStep.update({ where: { id: stepId }, data: { voiceScript: text.trim(), voiceStatus: "generating" } });
+    await prisma.demoStep.update({
+      where: { id: stepId },
+      data: { voiceScript: text.trim(), voiceStatus: "generating" },
+    });
 
     const ttsRes = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${voiceId}`, {
       method: "POST",
-      headers: { "xi-api-key": apiKey, "Content-Type": "application/json", Accept: "audio/mpeg" },
+      headers: {
+        "xi-api-key": apiKey,
+        "Content-Type": "application/json",
+        Accept: "audio/mpeg",
+      },
       body: JSON.stringify({
         text: text.trim(),
         model_id: "eleven_multilingual_v2",
@@ -63,7 +69,7 @@ export async function POST(req: Request) {
 
     return NextResponse.json({ audioUrl, voiceId, message: "Voice generated successfully" });
   } catch (err: any) {
-    console.error("voice/generate:", err);
+    console.error("voice/generate error:", err);
     return NextResponse.json({ error: err?.message ?? "Internal error" }, { status: 500 });
   }
 }
