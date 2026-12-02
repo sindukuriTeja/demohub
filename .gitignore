@@ -9,5 +9,7 @@ out
 prisma/dev.db
 prisma/prisma/dev.db
 
-# Recorder screenshots / uploads (generated at runtime)
+# Recorder screenshots / uploads (generated at runtime — stored on Cloudinary in prod)
 public/uploads
+public/avatars
+public/voice

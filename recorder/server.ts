@@ -6,12 +6,17 @@ import * as fs from "fs";
 import * as path from "path";
 import * as http from "http";
 
-const WS_PORT = parseInt(process.env.RECORDER_PORT || "3001");
+const WS_PORT = parseInt(process.env.PORT || process.env.RECORDER_PORT || "3001");
 const MAX_SESSIONS = parseInt(process.env.MAX_RECORDER_SESSIONS || "3");
 const IDLE_MINUTES = parseInt(process.env.SESSION_IDLE_MINUTES || "20");
 const DPR = parseFloat(process.env.RECORDER_DPR || "1");
 const UPLOADS_DIR = path.join(process.cwd(), "public", "uploads");
-const NEXT_PORT = process.env.PORT || "3000";
+const NEXT_PORT = process.env.NEXT_PORT || process.env.PORT || "3000";
+// When deployed, Next.js lives on Vercel and the recorder on Render.
+// Set NEXT_PUBLIC_APP_URL (Vercel URL) in the recorder's Render env vars.
+const NEXT_BASE_URL = process.env.NEXT_PUBLIC_APP_URL
+  ? process.env.NEXT_PUBLIC_APP_URL.replace(/\/$/, "")
+  : `http://localhost:${NEXT_PORT}`;
 
 if (!fs.existsSync(UPLOADS_DIR)) fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 
@@ -32,6 +37,8 @@ interface Session {
   sensitiveSelectors: string[];
   autoHideSensitive: boolean;
   lastActivity: number;
+  cdpClient: any;           // current CDP session for screencast
+  navigating: boolean;      // true while a navigation is in-flight
 }
 
 const sessions = new Map<string, Session>();
@@ -135,7 +142,16 @@ async function getElementInfo(page: Page, x: number, y: number) {
 }
 
 async function startScreencast(session: Session) {
+  // Detach any previous CDP session cleanly
+  if (session.cdpClient) {
+    try { await session.cdpClient.send("Page.stopScreencast"); } catch {}
+    try { await session.cdpClient.detach(); } catch {}
+    session.cdpClient = null;
+  }
+
   const client = await session.context.newCDPSession(session.page);
+  session.cdpClient = client;
+
   await client.send("Page.startScreencast", {
     format: "jpeg",
     quality: 70,
@@ -155,12 +171,27 @@ async function startScreencast(session: Session) {
 }
 
 async function saveScreenshot(session: Session, stepId: string): Promise<string> {
+  // Take screenshot as PNG buffer
+  const pngBuffer = await session.page.screenshot({ type: "png" });
+
+  // If Cloudinary is configured, upload there (required for Render deployment)
+  if (process.env.CLOUDINARY_CLOUD_NAME) {
+    const { uploadToCloudinary } = await import("../lib/cloudinary");
+    const url = await uploadToCloudinary(
+      pngBuffer,
+      `demohub/uploads/${session.demoId}`,
+      `${stepId}.png`,
+      "image"
+    );
+    return url;
+  }
+
+  // Fallback: save to local disk (dev / Docker)
   const dir = path.join(UPLOADS_DIR, session.demoId);
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-  const filename = `${stepId}.png`;
-  const filepath = path.join(dir, filename);
-  await session.page.screenshot({ path: filepath, type: "png" });
-  return `/uploads/${session.demoId}/${filename}`;
+  const filepath = path.join(dir, `${stepId}.png`);
+  fs.writeFileSync(filepath, pngBuffer);
+  return `/uploads/${session.demoId}/${stepId}.png`;
 }
 
 async function processClick(session: Session, x: number, y: number, ws: WebSocket) {
@@ -170,7 +201,7 @@ async function processClick(session: Session, x: number, y: number, ws: WebSocke
     // 1. Move mouse
     await session.page.mouse.move(x, y);
 
-    // 2. Get element info
+    // 2. Get element info BEFORE the click (page is stable here)
     const elInfo = await getElementInfo(session.page, x, y);
 
     // 3. Apply sensitive blurs if enabled
@@ -179,16 +210,38 @@ async function processClick(session: Session, x: number, y: number, ws: WebSocke
       await applyBlurs(session.page, sens, session.sensitiveSelectors);
     }
 
-    // 4. Take screenshot BEFORE click
+    // 4. Take screenshot BEFORE click (captures the "before" state)
     const stepId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const screenshotUrl = await saveScreenshot(session, stepId);
 
-    // 5. Remove blurs
+    // 5. Remove blurs before the actual click
     if (session.autoHideSensitive) await removeBlurs(session.page);
 
-    // 6. Deliver the click
+    // 6. Deliver the click — wrap in a navigation-aware race so mouse.up()
+    //    doesn't throw if the click causes an immediate navigation.
+    session.navigating = false;
+    const navPromise = session.page.waitForNavigation({ waitUntil: "domcontentloaded", timeout: 5000 })
+      .then(() => { session.navigating = true; })
+      .catch(() => {});
+
     await session.page.mouse.down();
-    await session.page.mouse.up();
+    await session.page.mouse.up().catch(() => {}); // safe even if page navigated
+
+    // Wait up to 5 s for a navigation; if none, do a quick networkidle wait
+    await Promise.race([
+      navPromise,
+      new Promise<void>((r) => setTimeout(r, 5000)),
+    ]);
+
+    if (session.navigating) {
+      // Page navigated — wait for it to fully load then restart screencast
+      await session.page.waitForLoadState("domcontentloaded", { timeout: 8000 }).catch(() => {});
+      await session.page.waitForLoadState("networkidle", { timeout: 5000 }).catch(() => {});
+      await startScreencast(session).catch(() => {});
+    } else {
+      // No navigation — just let the page settle briefly
+      await session.page.waitForLoadState("networkidle", { timeout: 2000 }).catch(() => {});
+    }
 
     // 7. Build hotspot from element rect
     const hotspot = elInfo?.rect
@@ -237,7 +290,7 @@ async function processClick(session: Session, x: number, y: number, ws: WebSocke
       }),
     };
 
-    // Send step_created immediately (include click coords for ring/bubble)
+    // Send step_created immediately
     sendJson(ws, {
       type: "step_created",
       id: stepId,
@@ -253,7 +306,7 @@ async function processClick(session: Session, x: number, y: number, ws: WebSocke
     // Save to DB via internal API
     let savedId = stepId;
     try {
-      const res = await fetch(`http://localhost:${NEXT_PORT}/api/recorder/step`, {
+      const res = await fetch(`${NEXT_BASE_URL}/api/recorder/step`, {
         method: "POST",
         headers: { "Content-Type": "application/json", "x-recorder-token": session.token },
         body: JSON.stringify({ sessionId: session.id, stepId, ...stepData }),
@@ -261,18 +314,13 @@ async function processClick(session: Session, x: number, y: number, ws: WebSocke
       const saved = await res.json();
       if (saved?.id) savedId = saved.id;
 
-      // Trigger AI caption
+      // Trigger AI caption (non-blocking)
       triggerAICaption(session, savedId, elInfo, screenshotUrl, ws);
     } catch (e) {
       console.error("Failed to save step:", e);
     }
 
-    // Wait for page settle
-    try {
-      await session.page.waitForLoadState("networkidle", { timeout: 1500 });
-    } catch {}
-
-    // Send updated URL/title
+    // Send updated URL/title after navigation settled
     const url = session.page.url();
     const title = await session.page.title().catch(() => "");
     sendJson(ws, { type: "state", url, title, stepCount: session.stepCount });
@@ -289,7 +337,7 @@ async function triggerAICaption(
   ws: WebSocket
 ) {
   try {
-    const res = await fetch(`http://localhost:${NEXT_PORT}/api/recorder/caption`, {
+    const res = await fetch(`${NEXT_BASE_URL}/api/recorder/caption`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "x-recorder-token": session.token },
       body: JSON.stringify({ stepId, elInfo, screenshotUrl, sessionId: session.id }),
@@ -305,6 +353,13 @@ async function triggerAICaption(
 
 // ─── HTTP + WebSocket server ──────────────────────────────────────
 const httpServer = http.createServer(async (req, res) => {
+  // ── Health check (Render uses this) ───────────────────────────────────────
+  if (req.method === "GET" && req.url === "/health") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true, sessions: sessions.size }));
+    return;
+  }
+
   if (req.method === "POST" && req.url === "/create-session") {
     let body = "";
     req.on("data", (chunk) => {
@@ -454,7 +509,7 @@ wss.on("connection", async (ws, req) => {
             title: "Screenshot",
             callout: "",
           });
-          await fetch(`http://localhost:${NEXT_PORT}/api/recorder/step`, {
+          await fetch(`${NEXT_BASE_URL}/api/recorder/step`, {
             method: "POST",
             headers: { "Content-Type": "application/json", "x-recorder-token": session.token },
             body: JSON.stringify({
@@ -474,7 +529,7 @@ wss.on("connection", async (ws, req) => {
             session.stepCount--;
             sendJson(ws, { type: "state", stepCount: session.stepCount });
             sendJson(ws, { type: "undo_ok" });
-            await fetch(`http://localhost:${NEXT_PORT}/api/recorder/undo`, {
+            await fetch(`${NEXT_BASE_URL}/api/recorder/undo`, {
               method: "POST",
               headers: { "Content-Type": "application/json", "x-recorder-token": session.token },
               body: JSON.stringify({ sessionId: session.id }),
@@ -487,7 +542,7 @@ wss.on("connection", async (ws, req) => {
           await closeSession(session.id, "stopped");
           sendJson(ws, { type: "stopped", demoId });
         } else if (msg.action === "cancel") {
-          await fetch(`http://localhost:${NEXT_PORT}/api/recorder/cancel`, {
+          await fetch(`${NEXT_BASE_URL}/api/recorder/cancel`, {
             method: "POST",
             headers: { "Content-Type": "application/json", "x-recorder-token": session.token },
             body: JSON.stringify({ sessionId: session.id }),
@@ -563,10 +618,25 @@ export async function createSession(params: {
     sensitiveSelectors: [],
     autoHideSensitive: true,
     lastActivity: Date.now(),
+    cdpClient: null,
+    navigating: false,
   };
 
   sessions.set(params.id, session);
   resetIdle(session);
+
+  // Auto-restart screencast whenever the main frame navigates outside of a
+  // managed processClick (e.g. form submit, JS redirect, back/forward nav).
+  page.on("framenavigated", async (frame) => {
+    if (frame !== page.mainFrame()) return;
+    const s = sessions.get(params.id);
+    if (!s || s.status === "closed") return;
+    // Small delay to let the new document attach before CDP
+    setTimeout(() => startScreencast(s).catch(() => {}), 300);
+    const url = frame.url();
+    const title = await page.title().catch(() => "");
+    sendJson(s.ws, { type: "state", url, title });
+  });
 }
 
 export function getSession(id: string) {

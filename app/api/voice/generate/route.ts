@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/db";
+import { uploadToCloudinary } from "@/lib/cloudinary";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -14,7 +15,7 @@ export async function POST(req: Request) {
     if (!apiKey) return NextResponse.json({ error: "ELEVENLABS_API_KEY not set" }, { status: 503 });
 
     const { stepId, text, voiceId: reqVoiceId } = await req.json();
-    if (!stepId) return NextResponse.json({ error: "stepId required" }, { status: 400 });
+    if (!stepId)       return NextResponse.json({ error: "stepId required" }, { status: 400 });
     if (!text?.trim()) return NextResponse.json({ error: "text required" }, { status: 400 });
 
     const step = await prisma.demoStep.findFirst({
@@ -53,14 +54,14 @@ export async function POST(req: Request) {
     }
 
     const audioBuffer = Buffer.from(await ttsRes.arrayBuffer());
+    const filename    = `${stepId}.mp3`;
 
-    const fs = await import("fs");
-    const path = await import("path");
-    const dir = path.join(process.cwd(), "public", "voice", step.demoId);
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    const filename = `${stepId}.mp3`;
-    fs.writeFileSync(path.join(dir, filename), audioBuffer);
-    const audioUrl = `/voice/${step.demoId}/${filename}`;
+    const audioUrl = await uploadToCloudinary(
+      audioBuffer,
+      `demohub/voice/${step.demoId}`,
+      filename,
+      "raw"          // "raw" preserves the .mp3 extension and serves it as-is
+    );
 
     await prisma.demoStep.update({
       where: { id: stepId },

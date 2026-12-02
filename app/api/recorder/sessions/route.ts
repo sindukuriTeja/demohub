@@ -66,8 +66,13 @@ export async function POST(req: Request) {
 
   // Launch Playwright session via the recorder server
   try {
-    const recorderPort = process.env.RECORDER_PORT || "3001";
-    const res = await fetch(`http://localhost:${recorderPort}/create-session`, {
+    // In production: RECORDER_SERVICE_URL = https://your-recorder.onrender.com
+    // In development: falls back to localhost:3001
+    const recorderBase = process.env.RECORDER_SERVICE_URL
+      ? process.env.RECORDER_SERVICE_URL.replace(/\/$/, "")
+      : `http://localhost:${process.env.RECORDER_PORT || "3001"}`;
+
+    const res = await fetch(`${recorderBase}/create-session`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -95,8 +100,11 @@ export async function POST(req: Request) {
   // Mark session recording now that the browser is up
   await prisma.recorderSession.update({ where: { id }, data: { status: "recording" } });
 
-  const wsUrl = `ws://localhost:${process.env.RECORDER_PORT || 3001}/${id}`;
-  // insertAfter / rememberLogin are accepted for forward-compat
+  const recorderBase = process.env.RECORDER_SERVICE_URL
+    ? process.env.RECORDER_SERVICE_URL.replace(/\/$/, "")
+    : `http://localhost:${process.env.RECORDER_PORT || "3001"}`;
+  // Convert http(s):// → ws(s)://
+  const wsUrl = recorderBase.replace(/^http/, "ws") + `/${id}`;
   void insertAfter;
   void rememberLogin;
   return NextResponse.json({ sessionId: id, wsUrl, token });

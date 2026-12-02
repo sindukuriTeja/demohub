@@ -115,6 +115,7 @@ export default function EditorPage() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             steps: steps.map(s => s.id === updatedStep.id ? updatedStep : s).map((s, i) => ({
+              id: s.id,
               order: i, title: s.title, description: s.description,
               snapshot: s.snapshot, hotspots: s.hotspots,
               callout: s.callout, hotspot: s.hotspot,
@@ -174,7 +175,7 @@ export default function EditorPage() {
     if (selectedIdx >= newSteps.length) setSelectedIdx(Math.max(0, newSteps.length - 1));
     await fetch(`/api/demos/${demoId}/steps`, {
       method: "PUT", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ steps: newSteps.map((s, i) => ({ ...s, order: i })) }),
+      body: JSON.stringify({ steps: newSteps.map((s, i) => ({ ...s, id: s.id, order: i })) }),
     });
   }
 
@@ -1062,82 +1063,141 @@ function AvatarPanel({ step, demo, onUpdate, steps, demoId }: any) {
     }
     setMergingAll(true); setError(""); setProgress(0);
     try {
-      // Load all video blobs
-      const videoBlobs: Blob[] = [];
-      for (let i = 0; i < videoSteps.length; i++) {
-        const url = videoSteps[i].avatarVideoUrl;
-        const res = await fetch(url);
-        if (!res.ok) throw new Error(`Could not load video for step ${i+1}`);
-        videoBlobs.push(await res.blob());
-        setProgress(Math.round(((i+1) / videoSteps.length) * 40));
-      }
-
-      // Decode each video into frames using an offscreen video element
-      // Then re-encode them all into one continuous MediaRecorder recording
       const W = 1280, H = 720;
       const canvas = document.createElement("canvas");
       canvas.width = W; canvas.height = H;
       const ctx = canvas.getContext("2d")!;
 
-      const mimeType = MediaRecorder.isTypeSupported("video/webm;codecs=vp9")
-        ? "video/webm;codecs=vp9" : "video/webm";
+      // Single AudioContext for the whole merge session
+      const audioCtx = new AudioContext();
+      const audioDest = audioCtx.createMediaStreamDestination();
 
-      const stream = canvas.captureStream(30);
-      const videoTrack = stream.getVideoTracks()[0] as any;
-      const recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 8_000_000 });
+      // Canvas video stream
+      const canvasStream = canvas.captureStream(30);
+      const videoTrack = canvasStream.getVideoTracks()[0] as any;
+
+      // Combined stream: canvas video + mixed audio
+      const combined = new MediaStream([
+        ...canvasStream.getVideoTracks(),
+        ...audioDest.stream.getAudioTracks(),
+      ]);
+
+      const mimeType = MediaRecorder.isTypeSupported("video/webm;codecs=vp9,opus")
+        ? "video/webm;codecs=vp9,opus"
+        : MediaRecorder.isTypeSupported("video/webm;codecs=vp8,opus")
+        ? "video/webm;codecs=vp8,opus"
+        : "video/webm";
+
+      const recorder = new MediaRecorder(combined, { mimeType, videoBitsPerSecond: 8_000_000 });
       const chunks: BlobPart[] = [];
       recorder.ondataavailable = (e) => { if (e.data.size > 0) chunks.push(e.data); };
-      const finalDone = new Promise<Blob>(res => { recorder.onstop = () => res(new Blob(chunks, { type: mimeType })); });
+      const finalDone = new Promise<Blob>(resolve => {
+        recorder.onstop = () => resolve(new Blob(chunks, { type: mimeType }));
+      });
 
       recorder.start(100);
 
-      for (let i = 0; i < videoBlobs.length; i++) {
-        setProgress(40 + Math.round((i / videoBlobs.length) * 55));
-        const blobUrl = URL.createObjectURL(videoBlobs[i]);
-        const vid = document.createElement("video");
-        vid.src = blobUrl; vid.muted = false;
+      // Process each clip sequentially
+      for (let i = 0; i < videoSteps.length; i++) {
+        setProgress(Math.round(((i) / videoSteps.length) * 95));
 
-        await new Promise<void>((res, rej) => {
-          vid.onloadedmetadata = () => res();
-          vid.onerror = () => rej(new Error("Video load error"));
-          setTimeout(res, 3000); // safety timeout
+        const clipUrl = videoSteps[i].avatarVideoUrl as string;
+
+        // Fetch the blob so we can decode audio separately
+        const clipRes = await fetch(clipUrl);
+        if (!clipRes.ok) throw new Error(`Could not load video for step ${i + 1}`);
+        const clipArrayBuffer = await clipRes.arrayBuffer();
+        const clipBlob = new Blob([clipArrayBuffer], { type: "video/webm" });
+        const blobUrl = URL.createObjectURL(clipBlob);
+
+        // Decode audio track from the clip
+        let clipAudioBuf: AudioBuffer | null = null;
+        try {
+          clipAudioBuf = await audioCtx.decodeAudioData(clipArrayBuffer.slice(0));
+        } catch {
+          // clip may have no audio — continue without it
+        }
+
+        // Create video element for frame capture — muted so no double audio
+        const vid = document.createElement("video");
+        vid.src = blobUrl;
+        vid.muted = true;
+        vid.playsInline = true;
+
+        // Wait for metadata to load and duration to be known
+        await new Promise<void>((resolve, reject) => {
+          vid.oncanplaythrough = () => resolve();
+          vid.onerror = () => reject(new Error(`Video load error for step ${i + 1}`));
+          vid.load();
+          setTimeout(resolve, 4000); // safety timeout
         });
 
-        vid.currentTime = 0;
-        await new Promise<void>(r => setTimeout(r, 100));
+        // Seek to start and wait for seeked event
+        await new Promise<void>(resolve => {
+          vid.onseeked = () => resolve();
+          vid.currentTime = 0;
+          setTimeout(resolve, 500);
+        });
 
-        const duration = vid.duration || 3;
-        const startTime = performance.now();
+        const duration = isFinite(vid.duration) && vid.duration > 0 ? vid.duration : 3;
 
-        // Play & capture frames
-        await new Promise<void>((res) => {
-          function captureLoop() {
-            const elapsed = (performance.now() - startTime) / 1000;
-            if (elapsed >= duration) { res(); return; }
+        // Start the audio for this clip through AudioContext
+        let audioSrc: AudioBufferSourceNode | null = null;
+        if (clipAudioBuf) {
+          audioSrc = audioCtx.createBufferSource();
+          audioSrc.buffer = clipAudioBuf;
+          audioSrc.connect(audioDest);
+          audioSrc.start(0);
+        }
+
+        // Play video and capture frames via rAF-driven loop
+        await new Promise<void>(resolve => {
+          vid.onended = () => resolve();
+
+          // rAF loop — draws each frame as the video plays naturally
+          let rafId: number;
+          function drawLoop() {
+            if (vid.ended || vid.currentTime >= duration) {
+              cancelAnimationFrame(rafId);
+              resolve();
+              return;
+            }
             ctx.drawImage(vid, 0, 0, W, H);
             if (videoTrack?.requestFrame) videoTrack.requestFrame();
-            vid.currentTime = Math.min(elapsed, duration - 0.05);
-            setTimeout(captureLoop, 1000/30);
+            rafId = requestAnimationFrame(drawLoop);
           }
-          vid.play().then(captureLoop).catch(() => res());
+
+          vid.play().then(() => {
+            rafId = requestAnimationFrame(drawLoop);
+          }).catch(() => resolve());
+
+          // Hard timeout fallback: duration + 1 s
+          setTimeout(resolve, (duration + 1) * 1000);
         });
 
+        // Draw the last frame one more time and hold for a frame
+        ctx.drawImage(vid, 0, 0, W, H);
+        if (videoTrack?.requestFrame) videoTrack.requestFrame();
+        await new Promise<void>(r => setTimeout(r, 100));
+
+        // Stop audio source and clean up
+        audioSrc?.stop();
         vid.pause();
         URL.revokeObjectURL(blobUrl);
+
+        setProgress(Math.round(((i + 1) / videoSteps.length) * 95));
       }
 
-      setProgress(96);
-      await new Promise<void>(r => setTimeout(r, 300));
+      // Brief pause before stopping to flush the last segment
+      await new Promise<void>(r => setTimeout(r, 400));
       recorder.stop();
+      audioCtx.close();
+
       const finalBlob = await finalDone;
+      setProgress(100);
 
       const url = URL.createObjectURL(finalBlob);
       setFinalVideoUrl(url);
-      setProgress(100);
-
-      // Trigger download immediately
-      const a = document.createElement("a");
-      a.href = url; a.download = `${demo.title || "demo"}_final.webm`; a.click();
 
     } catch (e: any) {
       setError("Merge failed: " + e.message);
@@ -1289,7 +1349,7 @@ function AvatarPanel({ step, demo, onUpdate, steps, demoId }: any) {
             className="w-full flex items-center justify-center gap-2 py-3.5 bg-gradient-to-r from-[#5B3DF5] to-[#7C5CFF] hover:from-[#4C2FE0] hover:to-[#6B4BEF] disabled:opacity-50 text-white rounded-xl text-sm font-semibold transition-all">
             {mergingAll
               ? <><span className="animate-spin">⏳</span> Merging… {progress}%</>
-              : <><span>🎞</span> Merge all {stepsWithVideo} videos → Download final</>}
+              : <><span>🎞</span> Merge all {stepsWithVideo} videos</>}
           </button>
 
           {mergingAll && (
@@ -1299,10 +1359,37 @@ function AvatarPanel({ step, demo, onUpdate, steps, demoId }: any) {
           )}
 
           {finalVideoUrl && (
-            <div className="bg-green-50 border border-green-200 rounded-xl p-3 flex items-center justify-between">
-              <span className="text-xs font-semibold text-green-700">🎉 Final video downloaded!</span>
-              <a href={finalVideoUrl} download={`${demo.title || "demo"}_final.webm`}
-                className="text-xs text-[#5B3DF5] font-medium hover:underline">⬇ Download again</a>
+            <div className="rounded-xl border border-green-200 overflow-hidden">
+              {/* Header */}
+              <div className="px-4 py-3 bg-green-50 border-b border-green-200 flex items-center justify-between">
+                <span className="text-sm font-semibold text-green-700">🎉 Final video ready</span>
+                <button
+                  onClick={() => { setFinalVideoUrl(""); }}
+                  className="text-xs text-slate-400 hover:text-red-500"
+                  title="Clear and re-merge"
+                >
+                  ✕ Clear
+                </button>
+              </div>
+
+              {/* Video player */}
+              <video
+                src={finalVideoUrl}
+                controls
+                className="w-full bg-black"
+                style={{ maxHeight: 220 }}
+              />
+
+              {/* Download button */}
+              <div className="px-4 py-3 bg-green-50 border-t border-green-200">
+                <a
+                  href={finalVideoUrl}
+                  download={`${demo.title || "demo"}_final.webm`}
+                  className="w-full flex items-center justify-center gap-2 py-2.5 bg-[#5B3DF5] hover:bg-[#4C2FE0] text-white rounded-xl text-sm font-semibold transition-colors"
+                >
+                  ⬇ Download final video
+                </a>
+              </div>
             </div>
           )}
         </div>

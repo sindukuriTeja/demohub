@@ -164,35 +164,42 @@ export async function PUT(
       return NextResponse.json({ error: "steps must be an array" }, { status: 400 });
     }
 
-    // Delete existing steps and recreate
-    await prisma.demoStep.deleteMany({ where: { demoId: params.id } });
+    // Upsert each step by its existing id so voice/avatar references are preserved.
+    // Steps that arrive without an id (e.g. chapter cards created client-side)
+    // are created fresh. Steps that no longer exist in the payload are deleted.
+    const incomingIds = steps.filter((s: any) => s.id && !s.id.startsWith("dup-") && !s.id.startsWith("ch-")).map((s: any) => s.id);
 
-    const created = await prisma.demoStep.createMany({
-      data: steps.map((s: any, i: number) => ({
+    // Delete steps that were removed in the editor
+    await prisma.demoStep.deleteMany({
+      where: { demoId: params.id, id: { notIn: incomingIds.length > 0 ? incomingIds : ["__none__"] } },
+    });
+
+    // Upsert each step individually to preserve the id
+    for (let i = 0; i < steps.length; i++) {
+      const s = steps[i];
+      const data = {
         demoId: params.id,
         order: s.order ?? i,
-        title: s.title,
-        description: s.description,
-        snapshot: s.snapshot,
+        title: s.title ?? null,
+        description: s.description ?? null,
+        snapshot: s.snapshot ?? null,
         hotspots: typeof s.hotspots === "string" ? s.hotspots : JSON.stringify(s.hotspots || []),
-        videoUrl: s.videoUrl,
-        duration: s.duration,
-        // Supademo recorder / editor fields
+        videoUrl: s.videoUrl ?? null,
+        duration: s.duration ?? null,
         type: s.type ?? "click",
-        pageUrl: s.pageUrl,
-        pageTitle: s.pageTitle,
-        clickX: s.clickX,
-        clickY: s.clickY,
-        elementJson: s.elementJson,
-        callout: s.callout,
-        hotspot: s.hotspot,
-        blurs: s.blurs,
-        annotations: s.annotations,
-        crop: s.crop,
-        background: s.background,
+        pageUrl: s.pageUrl ?? null,
+        pageTitle: s.pageTitle ?? null,
+        clickX: s.clickX ?? null,
+        clickY: s.clickY ?? null,
+        elementJson: s.elementJson ?? null,
+        callout: s.callout ?? null,
+        hotspot: s.hotspot ?? null,
+        blurs: s.blurs ?? null,
+        annotations: s.annotations ?? null,
+        crop: s.crop ?? null,
+        background: s.background ?? null,
         aiStatus: s.aiStatus ?? "pending",
-        screenshotUrl: s.screenshotUrl,
-        // Voice / avatar fields — preserve when doing editor auto-save
+        screenshotUrl: s.screenshotUrl ?? null,
         voiceScript: s.voiceScript ?? null,
         voiceAudioUrl: s.voiceAudioUrl ?? null,
         voiceStatus: s.voiceStatus ?? "none",
@@ -200,11 +207,24 @@ export async function PUT(
         avatarStatus: s.avatarStatus ?? "none",
         avatarImageUrl: s.avatarImageUrl ?? null,
         avatarTalkId: s.avatarTalkId ?? null,
-      })),
-    });
+      };
 
-    return NextResponse.json({ count: created.count });
+      if (s.id && !s.id.startsWith("dup-") && !s.id.startsWith("ch-")) {
+        // Known persistent id — upsert
+        await prisma.demoStep.upsert({
+          where: { id: s.id },
+          update: data,
+          create: { id: s.id, ...data },
+        });
+      } else {
+        // New step (chapter card or duplicated) — create with fresh id
+        await prisma.demoStep.create({ data });
+      }
+    }
+
+    return NextResponse.json({ count: steps.length });
   } catch (error: any) {
+    console.error("PUT /steps error:", error);
     return NextResponse.json({ error: "Failed to save steps" }, { status: 500 });
   }
 }

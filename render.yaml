@@ -1,0 +1,36 @@
+services:
+  # ── DemoHub Recorder (WebSocket + Playwright) ─────────────────────────────
+  - type: web
+    name: demohub-recorder
+    runtime: node
+    region: oregon
+    plan: starter          # upgrade to Standard for better performance
+    buildCommand: npm ci && npx playwright install chromium --with-deps
+    startCommand: npx ts-node --project tsconfig.server.json recorder/server.ts
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: RECORDER_PORT
+        value: "10000"           # Render assigns port via $PORT; ts-node reads this
+      - key: PORT
+        value: "10000"
+      # Set these in the Render dashboard (not committed to git):
+      - key: NEXT_PUBLIC_APP_URL
+        sync: false              # your Vercel URL, e.g. https://demohub.vercel.app
+      - key: DATABASE_PROVIDER
+        sync: false              # postgresql
+      - key: DATABASE_URL
+        sync: false              # postgres://...
+      - key: GROQ_API_KEY
+        sync: false
+      - key: OPENAI_BASE_URL
+        sync: false
+      - key: AI_MODEL
+        sync: false
+      - key: CLOUDINARY_CLOUD_NAME
+        sync: false
+      - key: CLOUDINARY_API_KEY
+        sync: false
+      - key: CLOUDINARY_API_SECRET
+        sync: false
